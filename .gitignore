@@ -1,0 +1,12 @@
+build/
+dist/
+dist_stage/payload/
+docs/
+*.obj
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.asi
+*.dll
+*.zip
