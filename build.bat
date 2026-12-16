@@ -15,9 +15,9 @@ if errorlevel 1 exit /b 1
 echo [2/3] Compiling ViceBenchmark.asi...
 cl /nologo /std:c++17 /O2 /EHsc /MT /LD /W3 /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS ^
     /Isdk\inc /Isrc ^
-    src\main.cpp src\dxgi_hook.cpp src\stats.cpp src\config.cpp ^
+    src\main.cpp src\dxgi_hook.cpp src\stats.cpp src\config.cpp src\updater.cpp ^
     /Fe:build\ViceBenchmark.asi /Fo:build\ ^
-    /link build\ViceHook.lib user32.lib dxgi.lib d3d12.lib
+    /link build\ViceHook.lib user32.lib dxgi.lib d3d12.lib winhttp.lib
 if errorlevel 1 exit /b 1
 
 echo [3/3] Installing ViceBenchmark.asi into VODKA\mods\...

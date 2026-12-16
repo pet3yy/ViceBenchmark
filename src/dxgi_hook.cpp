@@ -25,16 +25,17 @@ Present1Fn g_origPresent1    = nullptr;
 bool       g_hookInstalled   = false;
 
 double     g_qpcToMs         = 0.0;
+std::atomic<bool>     g_samplingActive{false}; // false during normal gameplay -> 1-branch passthrough!
 std::atomic<uint64_t> g_totalPresents{0};
 std::atomic<bool>     g_recording{false};
 std::atomic<int>      g_currentScene{0};
 
-// Pre-allocated lock-free sample buffer for benchmark runs (up to 180,000 frames = 15 min @ 200 FPS).
+// On-demand sample buffer (allocated only while a benchmark session runs; 0 MB during normal gameplay).
 constexpr size_t kMaxSamples = 180000;
-FrameSample*          g_samples = nullptr;
-std::atomic<size_t>   g_sampleCount{0};
-std::atomic<int64_t>  g_recordStartQpc{0};
-std::atomic<int64_t>  g_lastPresentQpc{0};
+std::atomic<FrameSample*> g_samples{nullptr};
+std::atomic<size_t>       g_sampleCount{0};
+std::atomic<int64_t>      g_recordStartQpc{0};
+std::atomic<int64_t>      g_lastPresentQpc{0};
 
 // Rolling ring buffer of last 120 frametimes for live HUD / sparkline.
 constexpr int kRingSize = 120;
@@ -84,7 +85,8 @@ static void onFramePresented(IDXGISwapChain* swapChain) {
         }
     }
 
-    if (g_recording.load(std::memory_order_acquire) && g_samples) {
+    FrameSample* buf = g_samples.load(std::memory_order_acquire);
+    if (g_recording.load(std::memory_order_acquire) && buf) {
         int64_t startQpc = g_recordStartQpc.load(std::memory_order_relaxed);
         if (startQpc == 0) {
             g_recordStartQpc.compare_exchange_strong(startQpc, now, std::memory_order_relaxed);
@@ -92,14 +94,18 @@ static void onFramePresented(IDXGISwapChain* swapChain) {
         }
         size_t pos = g_sampleCount.fetch_add(1, std::memory_order_relaxed);
         if (pos < kMaxSamples) {
-            g_samples[pos].elapsedMs   = static_cast<double>(now - startQpc) * g_qpcToMs;
-            g_samples[pos].frametimeMs = ft;
-            g_samples[pos].sceneIndex  = g_currentScene.load(std::memory_order_relaxed);
+            buf[pos].elapsedMs   = static_cast<double>(now - startQpc) * g_qpcToMs;
+            buf[pos].frametimeMs = ft;
+            buf[pos].sceneIndex  = g_currentScene.load(std::memory_order_relaxed);
         }
     }
 }
 
 HRESULT STDMETHODCALLTYPE hookedPresent(IDXGISwapChain* self, UINT syncInterval, UINT flags) {
+    // Zero-overhead fast path during normal gameplay (1 predicted branch, no QPC, no atomics)
+    if (!g_samplingActive.load(std::memory_order_relaxed)) {
+        return g_origPresent(self, syncInterval, flags);
+    }
     tl_presentDepth++;
     HRESULT hr = g_origPresent(self, syncInterval, flags);
     tl_presentDepth--;
@@ -111,6 +117,9 @@ HRESULT STDMETHODCALLTYPE hookedPresent(IDXGISwapChain* self, UINT syncInterval,
 
 HRESULT STDMETHODCALLTYPE hookedPresent1(IDXGISwapChain1* self, UINT syncInterval, UINT flags,
                                          const DXGI_PRESENT_PARAMETERS* params) {
+    if (!g_samplingActive.load(std::memory_order_relaxed)) {
+        return g_origPresent1(self, syncInterval, flags, params);
+    }
     tl_presentDepth++;
     HRESULT hr = g_origPresent1(self, syncInterval, flags, params);
     tl_presentDepth--;
@@ -152,9 +161,7 @@ bool dxgiHookInit() {
     QueryPerformanceFrequency(&freq);
     g_qpcToMs = 1000.0 / static_cast<double>(freq.QuadPart);
 
-    if (!g_samples) {
-        g_samples = new FrameSample[kMaxSamples];
-    }
+    // Sample buffer is allocated lazily in dxgiBeginSession() so idle RAM usage is 0 MB.
 
     // Create a hidden dummy window for a temporary D3D12 swap chain to discover the exact DXGI vtable.
     WNDCLASSEXW wc{};
@@ -241,6 +248,7 @@ bool dxgiHookInit() {
 
 void dxgiHookShutdown() {
     g_recording.store(false, std::memory_order_release);
+    g_samplingActive.store(false, std::memory_order_release);
     if (g_hookInstalled && g_vtable) {
         if (g_origPresent) {
             patchVtableSlot(g_vtable, 8, reinterpret_cast<void*>(g_origPresent), nullptr);
@@ -251,14 +259,32 @@ void dxgiHookShutdown() {
         g_hookInstalled = false;
         g_vtable        = nullptr;
     }
-    // Give any in-flight Present call a brief moment before freeing buffer
     Sleep(20);
-    delete[] g_samples;
-    g_samples = nullptr;
+    FrameSample* old = g_samples.exchange(nullptr, std::memory_order_acq_rel);
+    delete[] old;
+}
+
+void dxgiBeginSession() {
+    if (!g_samples.load(std::memory_order_acquire)) {
+        g_samples.store(new FrameSample[kMaxSamples], std::memory_order_release);
+    }
+    g_lastPresentQpc.store(0, std::memory_order_relaxed);
+    g_ringHead.store(0, std::memory_order_relaxed);
+    g_totalPresents.store(0, std::memory_order_relaxed);
+    g_samplingActive.store(true, std::memory_order_release);
+}
+
+void dxgiEndSession() {
+    g_recording.store(false, std::memory_order_release);
+    g_samplingActive.store(false, std::memory_order_release);
+    Sleep(15); // let any in-flight Present exit
+    FrameSample* old = g_samples.exchange(nullptr, std::memory_order_acq_rel);
+    delete[] old;
 }
 
 bool dxgiHookActive() {
-    return g_hookInstalled && g_totalPresents.load(std::memory_order_relaxed) > 5;
+    return g_hookInstalled && (!g_samplingActive.load(std::memory_order_relaxed) ||
+                               g_totalPresents.load(std::memory_order_relaxed) > 5);
 }
 
 uint64_t dxgiTotalPresents() {
@@ -339,8 +365,8 @@ void dxgiRecordFallbackFrame(int sceneIndex) {
         QueryPerformanceFrequency(&freq);
         g_qpcToMs = 1000.0 / static_cast<double>(freq.QuadPart);
     }
-    if (!g_samples) {
-        g_samples = new FrameSample[kMaxSamples];
+    if (!g_samples.load(std::memory_order_acquire)) {
+        g_samples.store(new FrameSample[kMaxSamples], std::memory_order_release);
     }
     g_currentScene.store(sceneIndex, std::memory_order_relaxed);
     onFramePresented(nullptr);
@@ -350,8 +376,9 @@ std::vector<FrameSample> dxgiTakeRecordedSamples() {
     size_t n = g_sampleCount.load(std::memory_order_acquire);
     if (n > kMaxSamples) n = kMaxSamples;
     std::vector<FrameSample> out;
-    if (g_samples && n > 0) {
-        out.assign(g_samples, g_samples + n);
+    FrameSample* buf = g_samples.load(std::memory_order_acquire);
+    if (buf && n > 0) {
+        out.assign(buf, buf + n);
     }
     return out;
 }

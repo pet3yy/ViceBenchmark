@@ -22,6 +22,17 @@ struct FrametimeStats {
     size_t hitchesOver33ms = 0;
     size_t hitchesOver50ms = 0;
     size_t hitchesOver100ms = 0;
+    double smoothFramePct  = 0.0; // % of frames within smooth pacing threshold (<= max(p50*1.5, p50+4ms))
+    char   stabilityGrade  = '-'; // S / A / B / C / D
+};
+
+struct VodkaSettings {
+    std::string consoleProfile; // e.g. "Series S" / "Series X"
+    std::string rtMode;         // e.g. "Hardware RT" / "Off"
+    std::string upscaler;       // e.g. "DLSS" / "FSR" / "XeSS" / "TAAU"
+    std::string upscalerMode;   // e.g. "Quality" / "Balanced" / "Native"
+    std::string frameGen;       // e.g. "Off" / "DLSS 2x" / "FSR 2x"
+    std::string summary;        // single compact line for UI / Discord
 };
 
 struct SceneResult {
@@ -37,11 +48,17 @@ struct BenchmarkReport {
     std::string              cpuName;
     int                      cpuThreads = 0;
     uint64_t                 ramGB      = 0;
+    VodkaSettings            vodka;
+    int                      passes     = 1;
+    bool                     quickMode  = false;
     FrametimeStats           overall;
     std::vector<SceneResult> scenes;
     std::string              jsonPath;
     std::string              csvPath;
 };
+
+// Detect active VODKA graphics/profile settings from launcher-config.json, settings.ini & LARP_* env vars.
+VodkaSettings detectVodkaSettings(const std::string& modsDir);
 
 // Compute stats from a list of frametimes in milliseconds.
 FrametimeStats computeStats(const std::vector<float>& frametimesMs);
@@ -50,7 +67,10 @@ FrametimeStats computeStats(const std::vector<float>& frametimesMs);
 BenchmarkReport buildReport(const std::vector<FrameSample>& samples,
                             const std::vector<std::string>& sceneNames,
                             const std::string& timingSource,
-                            const AdapterInfo& adapter);
+                            const AdapterInfo& adapter,
+                            const std::string& modsDir,
+                            int passes,
+                            bool quickMode);
 
 // Save JSON summary and per-frame CSV into resultsDir. Updates report.jsonPath & report.csvPath.
 bool saveReportFiles(BenchmarkReport& report,

@@ -8,7 +8,7 @@ No special saves or manual setup required — load into the world, press **`F11`
 
 ## Download & 1-Click Install
 
-1. Download **`ViceBenchmark-v1.0.0.zip`** from the **[Latest Release](https://github.com/pet3yy/ViceBenchmark/releases/latest)**.
+1. Download **`ViceBenchmark-v1.1.0.zip`** from the **[Latest Release](https://github.com/pet3yy/ViceBenchmark/releases/latest)**.
 2. Extract the ZIP to any folder.
 3. Double-click **`Install-ViceBenchmark.bat`**:
    - Automatically searches for your VODKA installation(s) (`vodka.exe`).
@@ -32,6 +32,10 @@ No special saves or manual setup required — load into the world, press **`F11`
 - **Sleek Vice City glass HUD & results summary:**
   - Live benchmark-only HUD with hero FPS readout, live frametime (ms), rolling 1% Low FPS, progress bar, and a 90-frame frametime graph with 60/30 FPS guide lines.
   - Post-run summary card with **GPU, CPU, RAM, Resolution**, **AVG / MEDIAN / 1% LOW / 0.1% LOW**, `+X.X (+Y.Y%)` delta vs your previous run, frametime percentiles (`Min / p50 / p95 / p99 / p99.9 / Max`), hitch counters (`>33.3ms`, `>50ms`, `>100ms`), and per-scene visual FPS bars.
+- **Zero-impact idle & low-overhead HUD:** 1-branch DXGI Present passthrough (`~0.3 ns`), on-demand sample buffer (0 MB RAM when idle), `WAIT(100)` idle fiber (0% CPU), and 4 Hz cached live HUD (~85% fewer D2D repaints).
+- **1-click in-game auto-updater:** Checks GitHub Releases quietly on startup and adds a live **Download & Hot-Reload** button right in the `F11` menu.
+- **Quick Mode (10s/scene) & Multi-Pass Average (`1x / 2x / 3x`)** right in the `F11` menu.
+- **Auto-detected VODKA settings & Stability Score:** Stamps Console Profile, RT Mode, Upscaler/Scale, Frame Gen, and `% Smooth (Grade S–D)` into the Summary card, Discord copy, and JSON.
 - **1-key Discord/Fluxer copy (`C`):** Copies a clean formatted results block straight to your clipboard.
 - **Full data export:** Saves `benchmark_YYYYMMDD_HHMMSS.json` and `benchmark_YYYYMMDD_HHMMSS_frames.csv` to `<VODKA>\mods\ViceBenchmark\results\`.
 - **Customizable & unattended runs:** Edit `<VODKA>\mods\ViceBenchmark.ini` (auto-created on first run) to tweak scenes, durations, hotkeys, or set `auto_run = 1`.

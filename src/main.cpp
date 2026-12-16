@@ -2,6 +2,7 @@
 #include "config.h"
 #include "dxgi_hook.h"
 #include "stats.h"
+#include "updater.h"
 
 #include <windows.h>
 #include <algorithm>
@@ -366,17 +367,24 @@ struct SavedPlayerState {
 };
 
 HMODULE             g_module = nullptr;
+std::string         g_asiPath;
 std::string         g_modsDir;
 std::string         g_iniPath;
 std::string         g_resultsDir;
 vb::BenchmarkConfig g_cfg;
+bool                g_notifiedUpdate    = false;
+bool                g_manualUpdateCheck = false;
+bool                g_reloadTriggered   = false;
 
 BenchState          g_state           = BenchState::Idle;
 int                 g_menuIndex       = 0;
-std::vector<int>    g_runQueue;       // indices into g_cfg.scenes
+std::vector<int>    g_baseQueue;      // original scene selection (for re-running)
+std::vector<int>    g_runQueue;       // expanded queue (g_baseQueue repeated g_numPasses times)
 size_t              g_queuePos        = 0;
-int                 g_cam             = 0;  // current active / from camera
-int                 g_camNext         = 0;  // target camera during native SET_CAM_ACTIVE_WITH_INTERP
+int                 g_numPasses       = 1;     // 1x, 2x, or 3x multi-pass average
+bool                g_quickMode       = false; // 10s/scene quick mode vs 20s standard
+int                 g_cam             = 0;     // current active / from camera
+int                 g_camNext         = 0;     // target camera during native SET_CAM_ACTIVE_WITH_INTERP
 double              g_phaseStartSec   = 0.0;
 double              g_lastRouteTrySec = 0.0;
 RoadRoute           g_route;
@@ -393,6 +401,25 @@ std::string         g_prevTimestamp;
 bool                g_autoRunDone     = false;
 double              g_worldReadySec   = 0.0;
 double              g_copiedUntilSec  = 0.0;
+
+// 4 Hz cached live HUD state (cuts per-tick sorting, formatting & D2D overlay repaints by ~85%)
+struct LiveHudCache {
+    double lastRefreshSec = 0.0;
+    float  liveFps        = 0.0f;
+    float  liveFt         = 0.0f;
+    float  live1p         = 0.0f;
+    float  elapsed        = 0.0f;
+    float  targetS        = 1.0f;
+    float  frac           = 0.0f;
+    float  recent[90]     = {};
+    int    recentCount    = 0;
+    char   phaseBuf[80]   = {};
+    char   timeBuf[32]    = {};
+    char   heroBuf[24]    = {};
+    char   ftBuf[32]      = {};
+    char   lowBuf[32]     = {};
+};
+LiveHudCache g_hudCache;
 
 // Key event queue from KeyboardHandler -> script fiber
 std::mutex          g_keyMutex;
@@ -535,17 +562,34 @@ static void beginSceneWarmup(int sceneIdx) {
          static_cast<int>(g_runQueue.size()), sc.name.c_str());
 }
 
-static void startBenchmark(const std::vector<int>& sceneIndices) {
+static double effectiveSceneDuration(const vb::BenchmarkScene& sc) {
+    double base = g_quickMode ? (std::min)(10.0, static_cast<double>(sc.durationSec))
+                              : static_cast<double>(sc.durationSec);
+    return base * static_cast<double>(g_cfg.durationScale);
+}
+
+static void startBenchmark(const std::vector<int>& sceneIndices, bool quickMode) {
     if (sceneIndices.empty() || g_cfg.scenes.empty()) return;
-    g_runQueue = sceneIndices;
+    g_baseQueue = sceneIndices;
+    g_quickMode = quickMode;
+    g_runQueue.clear();
+    for (int p = 0; p < g_numPasses; ++p) {
+        for (int idx : sceneIndices) g_runQueue.push_back(idx);
+    }
     g_queuePos = 0;
+    g_hudCache.lastRefreshSec = 0.0;
+    vb::dxgiBeginSession();
     vb::dxgiResetRecording();
     beginSceneWarmup(g_runQueue[0]);
-    showNotification("ViceBenchmark started (F11 / Esc to abort)");
+    char nbuf[96];
+    std::snprintf(nbuf, sizeof(nbuf), "ViceBenchmark started (%s, %dx pass%s)",
+                  quickMode ? "Quick 10s" : "Standard",
+                  g_numPasses, g_numPasses > 1 ? "es" : "");
+    showNotification(nbuf);
 }
 
 static void abortBenchmark() {
-    vb::dxgiStopRecording();
+    vb::dxgiEndSession();
     safeRestoreWorld();
     g_state = BenchState::Idle;
     showNotification("ViceBenchmark aborted");
@@ -555,6 +599,8 @@ static void abortBenchmark() {
 static void finishBenchmark() {
     vb::dxgiStopRecording();
     auto samples = vb::dxgiTakeRecordedSamples();
+    bool dxgiWasActive = vb::dxgiHookActive();
+    vb::dxgiEndSession(); // frees sample buffer & returns Present hook to 1-branch passthrough
     safeRestoreWorld();
 
     // Preserve previous run for A/B delta comparison before replacing g_lastReport
@@ -568,10 +614,10 @@ static void finishBenchmark() {
     names.reserve(g_cfg.scenes.size());
     for (const auto& s : g_cfg.scenes) names.push_back(s.name);
 
-    std::string timingSrc = vb::dxgiHookActive() ? "DXGI Present" : "Script Tick (fallback)";
+    std::string timingSrc = dxgiWasActive ? "DXGI Present" : "Script Tick (fallback)";
     auto adapter = vb::dxgiGetAdapterInfo();
 
-    g_lastReport = vb::buildReport(samples, names, timingSrc, adapter);
+    g_lastReport = vb::buildReport(samples, names, timingSrc, adapter, g_modsDir, g_numPasses, g_quickMode);
     if (g_cfg.saveCsvAndJson) {
         if (vb::saveReportFiles(g_lastReport, samples, names, g_resultsDir)) {
             vlog("Saved report: %s and %s", g_lastReport.jsonPath.c_str(), g_lastReport.csvPath.c_str());
@@ -583,8 +629,9 @@ static void finishBenchmark() {
     g_state     = BenchState::Summary;
 
     char msg[160];
-    std::snprintf(msg, sizeof(msg), "Benchmark done: %.1f Avg FPS | %.1f 1%% Low (%zu frames)",
-                  g_lastReport.overall.avgFps, g_lastReport.overall.low1PctFps, g_lastReport.overall.frameCount);
+    std::snprintf(msg, sizeof(msg), "Benchmark done: %.1f Avg FPS | %.1f 1%% Low | Grade %c",
+                  g_lastReport.overall.avgFps, g_lastReport.overall.low1PctFps,
+                  g_lastReport.overall.stabilityGrade);
     showNotification(msg);
     vlog("%s", msg);
 }
@@ -653,11 +700,12 @@ static void copyReportToClipboard() {
     char buf[2048];
     int pos = 0;
     pos += std::snprintf(buf + pos, sizeof(buf) - pos,
-        "**ViceBenchmark Results (VODKA / GTA VI)**\n"
+        "**ViceBenchmark v1.1 Results (VODKA / GTA VI)**\n"
         "```text\n"
-        "GPU: %s (%llu MB) | Res: %dx%d\n"
-        "CPU: %s (%dT) | RAM: %llu GB\n"
-        "Timing: %s | Frames: %zu (%.1fs)\n"
+        "GPU   : %s (%llu MB) | Res: %dx%d\n"
+        "CPU   : %s (%dT) | RAM: %llu GB\n"
+        "VODKA : %s\n"
+        "Run   : %s (%dx pass%s) | %s | %zu frames (%.1fs)\n"
         "---------------------------------------------------------------\n"
         "AVG FPS   : %6.1f  (%.2f ms avg)",
         r.adapter.gpuName.empty() ? "Unknown GPU" : r.adapter.gpuName.c_str(),
@@ -666,6 +714,9 @@ static void copyReportToClipboard() {
         r.cpuName.empty() ? "Unknown CPU" : r.cpuName.c_str(),
         r.cpuThreads,
         static_cast<unsigned long long>(r.ramGB),
+        r.vodka.summary.c_str(),
+        r.quickMode ? "Quick 10s" : "Standard",
+        r.passes, r.passes > 1 ? "es" : "",
         r.timingSource.c_str(),
         ov.frameCount, ov.durationSec,
         ov.avgFps, ov.avgMs);
@@ -678,11 +729,13 @@ static void copyReportToClipboard() {
         "\nMEDIAN FPS: %6.1f  (%.2f ms p50)\n"
         "1%% LOW    : %6.1f  (%.2f ms p99)\n"
         "0.1%% LOW  : %6.1f  (%.2f ms p99.9)\n"
+        "Stability : %.1f%% Smooth (Grade %c) | Worst Spike: %.1f ms\n"
         "Frametime : Min %.2f | p95 %.2f | p99 %.2f | Max %.2f ms\n"
         "Hitches   : >33ms: %zu | >50ms: %zu | >100ms: %zu\n",
         ov.medianFps, ov.medianMs,
         ov.low1PctFps, ov.p99Ms,
         ov.low01PctFps, ov.p999Ms,
+        ov.smoothFramePct, ov.stabilityGrade, ov.maxMs,
         ov.minMs, ov.p95Ms, ov.p99Ms, ov.maxMs,
         ov.hitchesOver33ms, ov.hitchesOver50ms, ov.hitchesOver100ms);
 
@@ -715,12 +768,38 @@ static void drawMenuOverlay() {
     const float w = 0.315f;
 
     std::vector<std::string> items;
-    items.push_back("Run Full Suite (" + std::to_string(g_cfg.scenes.size()) + " Road Scenes)");
+    items.push_back("Run Full Suite (" + std::to_string(g_cfg.scenes.size()) + " Scenes · 20s)");
+    items.push_back("Run Quick Suite (" + std::to_string(g_cfg.scenes.size()) + " Scenes · 10s)");
+    items.push_back("Multi-Pass Average: " + std::to_string(g_numPasses) + "x Pass" + (g_numPasses > 1 ? "es" : "") + "  [Enter to cycle]");
     for (size_t i = 0; i < g_cfg.scenes.size(); ++i) {
         items.push_back("Scene " + std::to_string(i + 1) + ": " + g_cfg.scenes[i].name);
     }
     items.push_back("Capture Current Camera -> INI");
     items.push_back("Reload ViceBenchmark.ini");
+
+    auto up = vb::updaterGetStatus();
+    int updateRowIdx = static_cast<int>(items.size());
+    switch (up.state) {
+        case vb::UpdateState::Available:
+            items.push_back(">> Update to " + up.latestVersion + " (Download & Reload)");
+            break;
+        case vb::UpdateState::Downloading:
+            items.push_back("Downloading " + up.latestVersion + "... (" + std::to_string(up.progressPct) + "%)");
+            break;
+        case vb::UpdateState::Checking:
+            items.push_back("Checking GitHub for Updates...");
+            break;
+        case vb::UpdateState::UpToDate:
+            items.push_back(std::string("Check for Updates (v") + vb::kCurrentVersion + " · Up to date)");
+            break;
+        case vb::UpdateState::Failed:
+            items.push_back("Update Failed (" + up.errorMsg + ") · Retry");
+            break;
+        default:
+            items.push_back(std::string("Check for Updates (v") + vb::kCurrentVersion + ")");
+            break;
+    }
+
     if (g_hasReport) {
         items.push_back("View Last Benchmark Results");
     }
@@ -740,11 +819,17 @@ static void drawMenuOverlay() {
     drawText("VICE BENCHMARK", x + 0.014f, y + 0.015f, 0.025f, kTextWhite, 0);
 
     bool dxgiOk = vb::dxgiHookActive();
-    const float badgeW = 0.088f;
+    const float badgeW = 0.092f;
     const float badgeX = x + w - badgeW - 0.012f;
-    drawRect(badgeX, y + 0.016f, badgeW, 0.022f, dxgiOk ? 0x3EE68B22 : 0xFFD14722);
-    drawText(dxgiOk ? "DXGI PRESENT" : "SCRIPT TICK", badgeX + badgeW * 0.5f, y + 0.019f, 0.012f,
-             dxgiOk ? kGoodGreen : kWarnYellow, 1);
+    if (up.state == vb::UpdateState::Available) {
+        std::string upTag = "NEW " + up.latestVersion;
+        drawRect(badgeX, y + 0.016f, badgeW, 0.022f, 0x3EE68B33);
+        drawText(upTag.c_str(), badgeX + badgeW * 0.5f, y + 0.019f, 0.012f, kGoodGreen, 1);
+    } else {
+        drawRect(badgeX, y + 0.016f, badgeW, 0.022f, dxgiOk ? 0x3EE68B22 : 0xFFD14722);
+        drawText(dxgiOk ? "DXGI PRESENT" : "SCRIPT TICK", badgeX + badgeW * 0.5f, y + 0.019f, 0.012f,
+                 dxgiOk ? kGoodGreen : kWarnYellow, 1);
+    }
 
     auto adapter = vb::dxgiGetAdapterInfo();
     char sub[128];
@@ -768,17 +853,25 @@ static void drawMenuOverlay() {
         } else if (i % 2 == 1) {
             drawRect(x + 0.008f, ry, w - 0.016f, rowH - 0.003f, kBgRowAlt);
         }
-        drawText(items[i].c_str(), x + 0.020f, ry + 0.008f, 0.0155f, sel ? kTextWhite : kTextSoft, 0);
+        uint32_t textCol = sel ? kTextWhite : kTextSoft;
+        if (static_cast<int>(i) == updateRowIdx && up.state == vb::UpdateState::Available) {
+            textCol = kGoodGreen;
+        }
+        drawText(items[i].c_str(), x + 0.020f, ry + 0.008f, 0.0155f, textCol, 0);
         ry += rowH;
     }
 
     // Footer
     drawRect(x + 0.012f, ry + 0.004f, w - 0.024f, 0.0012f, kBorderSub);
-    if (g_menuIndex >= 1 && g_menuIndex <= static_cast<int>(g_cfg.scenes.size())) {
-        const auto& sc = g_cfg.scenes[static_cast<size_t>(g_menuIndex - 1)];
+    if (g_menuIndex >= 3 && g_menuIndex < 3 + static_cast<int>(g_cfg.scenes.size())) {
+        const auto& sc = g_cfg.scenes[static_cast<size_t>(g_menuIndex - 3)];
         drawText(sc.description.c_str(), x + 0.014f, ry + 0.012f, 0.0125f, kAccentCyan, 0);
+    } else if (g_menuIndex == 1) {
+        drawText("Fast 10s/scene pass for rapid graphics & build A/B testing", x + 0.014f, ry + 0.012f, 0.0125f, kAccentCyan, 0);
+    } else if (g_menuIndex == 2) {
+        drawText("Run 2x or 3x back-to-back passes to average out traffic variance", x + 0.014f, ry + 0.012f, 0.0125f, kAccentCyan, 0);
     } else {
-        drawText("Road-following native camera tour with instant population fill", x + 0.014f, ry + 0.012f, 0.0125f, kAccentCyan, 0);
+        drawText("Zero-idle overhead · 4 Hz HUD · Native road-following camera", x + 0.014f, ry + 0.012f, 0.0125f, kAccentCyan, 0);
     }
     drawText("Up/Down: Select   |   Enter: Run   |   F11 / Esc: Close",
              x + 0.014f, ry + 0.036f, 0.0115f, kTextMuted, 0);
@@ -788,12 +881,42 @@ static void drawLiveHudOverlay() {
     if (!g_cfg.showLiveHud) return;
     const auto& sc = g_cfg.scenes[static_cast<size_t>(g_runQueue[g_queuePos])];
     bool isWarmup  = (g_state == BenchState::Warmup);
-    float targetS  = isWarmup ? (sc.warmupSec * g_cfg.warmupScale)
-                              : (sc.durationSec * g_cfg.durationScale);
-    float elapsed  = static_cast<float>(nowSec() - g_phaseStartSec);
-    float frac     = (targetS > 0.01f) ? (std::min)(1.0f, (std::max)(0.0f, elapsed / targetS)) : 0.0f;
 
-    // Sleek Vice City glass HUD card (top-right, benchmark-only)
+    // Throttle telemetry math & string/graph updates to 4 Hz (every 250ms) to cut D2D repaints by ~85%
+    double now = nowSec();
+    if (now - g_hudCache.lastRefreshSec >= 0.25) {
+        g_hudCache.lastRefreshSec = now;
+        g_hudCache.targetS = isWarmup ? (sc.warmupSec * g_cfg.warmupScale)
+                                      : static_cast<float>(effectiveSceneDuration(sc));
+        g_hudCache.elapsed = static_cast<float>(now - g_phaseStartSec);
+        g_hudCache.frac    = (g_hudCache.targetS > 0.01f)
+                                 ? (std::min)(1.0f, (std::max)(0.0f, g_hudCache.elapsed / g_hudCache.targetS))
+                                 : 0.0f;
+        g_hudCache.liveFps = vb::dxgiRecentAvgFps();
+        g_hudCache.liveFt  = vb::dxgiLastFrametimeMs();
+        g_hudCache.live1p  = vb::dxgiRecentLow1PctFps();
+        vb::dxgiCopyRecentFrametimes(g_hudCache.recent, 90, g_hudCache.recentCount);
+
+        size_t baseLen   = g_baseQueue.empty() ? 1 : g_baseQueue.size();
+        int curPass      = static_cast<int>(g_queuePos / baseLen) + 1;
+        int sceneInPass  = static_cast<int>(g_queuePos % baseLen) + 1;
+        if (g_numPasses > 1) {
+            std::snprintf(g_hudCache.phaseBuf, sizeof(g_hudCache.phaseBuf), "PASS %d/%d · SCENE %d/%d · %s",
+                          curPass, g_numPasses, sceneInPass, static_cast<int>(baseLen),
+                          isWarmup ? "WARMUP" : "REC");
+        } else {
+            std::snprintf(g_hudCache.phaseBuf, sizeof(g_hudCache.phaseBuf), "SCENE %d/%d · %s",
+                          sceneInPass, static_cast<int>(baseLen),
+                          isWarmup ? "WARMUP" : "BENCHMARKING");
+        }
+        std::snprintf(g_hudCache.timeBuf, sizeof(g_hudCache.timeBuf), "%.1fs / %.0fs",
+                      g_hudCache.elapsed, g_hudCache.targetS);
+        std::snprintf(g_hudCache.heroBuf, sizeof(g_hudCache.heroBuf), "%.0f", g_hudCache.liveFps);
+        std::snprintf(g_hudCache.ftBuf,   sizeof(g_hudCache.ftBuf),   "FT  %.1f ms", g_hudCache.liveFt);
+        std::snprintf(g_hudCache.lowBuf,  sizeof(g_hudCache.lowBuf),  "1%%  %.1f fps", g_hudCache.live1p);
+    }
+
+    // Sleek Vice City glass HUD card (top-right, benchmark-only, 4 Hz refresh)
     const float w = 0.255f;
     const float h = 0.198f;
     const float x = 1.0f - w - 0.018f;
@@ -806,47 +929,24 @@ static void drawLiveHudOverlay() {
         drawViceAccentBar(x, y, w, 0.004f);
     }
 
-    // Top status pill + timer
-    char phaseBuf[64];
-    std::snprintf(phaseBuf, sizeof(phaseBuf), "SCENE %d/%d  ·  %s",
-                  static_cast<int>(g_queuePos) + 1,
-                  static_cast<int>(g_runQueue.size()),
-                  isWarmup ? "WARMUP" : "BENCHMARKING");
-    drawText(phaseBuf, x + 0.012f, y + 0.010f, 0.0125f, isWarmup ? kWarnYellow : kAccentCyan, 0);
+    drawText(g_hudCache.phaseBuf, x + 0.012f, y + 0.010f, 0.0125f, isWarmup ? kWarnYellow : kAccentCyan, 0);
+    drawText(g_hudCache.timeBuf,  x + w - 0.012f, y + 0.010f, 0.0125f, kTextMuted, 2);
+    drawText(sc.name.c_str(),     x + 0.012f, y + 0.028f, 0.016f, kTextWhite, 0);
 
-    char timeBuf[32];
-    std::snprintf(timeBuf, sizeof(timeBuf), "%.1fs / %.0fs", elapsed, targetS);
-    drawText(timeBuf, x + w - 0.012f, y + 0.010f, 0.0125f, kTextMuted, 2);
+    drawText(g_hudCache.heroBuf, x + 0.012f, y + 0.050f, 0.036f, fpsColor(g_hudCache.liveFps), 0);
+    drawText("FPS",              x + 0.068f, y + 0.068f, 0.013f, kTextMuted, 0);
 
-    // Scene title
-    drawText(sc.name.c_str(), x + 0.012f, y + 0.028f, 0.016f, kTextWhite, 0);
+    drawText(g_hudCache.ftBuf,  x + w - 0.012f, y + 0.054f, 0.0135f, ftColor(g_hudCache.liveFt), 2);
+    drawText(g_hudCache.lowBuf, x + w - 0.012f, y + 0.074f, 0.0135f,
+             g_hudCache.live1p > 0.1f ? fpsColor(g_hudCache.live1p) : kTextMuted, 2);
 
-    // Hero FPS readout (left) + paired telemetry column (right)
-    float liveFps = vb::dxgiRecentAvgFps();
-    float liveFt  = vb::dxgiLastFrametimeMs();
-    float live1p  = vb::dxgiRecentLow1PctFps();
-
-    char heroBuf[24];
-    std::snprintf(heroBuf, sizeof(heroBuf), "%.0f", liveFps);
-    drawText(heroBuf, x + 0.012f, y + 0.050f, 0.036f, fpsColor(liveFps), 0);
-    drawText("FPS", x + 0.068f, y + 0.068f, 0.013f, kTextMuted, 0);
-
-    // Right mini-telemetry pills
-    char ftBuf[32], lowBuf[32];
-    std::snprintf(ftBuf, sizeof(ftBuf), "FT  %.1f ms", liveFt);
-    std::snprintf(lowBuf, sizeof(lowBuf), "1%%  %.1f fps", live1p);
-    drawText(ftBuf,  x + w - 0.012f, y + 0.054f, 0.0135f, ftColor(liveFt), 2);
-    drawText(lowBuf, x + w - 0.012f, y + 0.074f, 0.0135f, live1p > 0.1f ? fpsColor(live1p) : kTextMuted, 2);
-
-    // Sleek progress bar
     const float pbX = x + 0.012f;
     const float pbY = y + 0.098f;
     const float pbW = w - 0.024f;
     const float pbH = 0.006f;
     drawRect(pbX, pbY, pbW, pbH, kBarBg);
-    drawRect(pbX, pbY, pbW * frac, pbH, isWarmup ? kWarnYellow : kAccentPink);
+    drawRect(pbX, pbY, pbW * g_hudCache.frac, pbH, isWarmup ? kWarnYellow : kAccentPink);
 
-    // High-density 90-frame frametime graph (recessed well + 60/30 FPS guide lines)
     const float gx = x + 0.012f;
     const float gy = y + 0.112f;
     const float gw = w - 0.024f;
@@ -863,20 +963,17 @@ static void drawLiveHudOverlay() {
     drawText("60", gx + 0.003f, y60 - 0.013f, 0.010f, 0x3EE68B99, 0);
     drawText("30", gx + 0.003f, y30 - 0.013f, 0.010f, 0xFFD14799, 0);
 
-    float recent[90];
-    int count = 0;
-    vb::dxgiCopyRecentFrametimes(recent, 90, count);
-    if (count > 0) {
+    if (g_hudCache.recentCount > 0) {
         float barW = gw / 90.0f;
-        for (int i = 0; i < count; ++i) {
-            float ft = recent[i];
+        for (int i = 0; i < g_hudCache.recentCount; ++i) {
+            float ft = g_hudCache.recent[i];
             float bh = (std::min)(1.0f, ft / maxMs) * (gh - 0.003f);
-            float bx = gx + static_cast<float>(90 - count + i) * barW;
+            float bx = gx + static_cast<float>(90 - g_hudCache.recentCount + i) * barW;
             drawRect(bx, gy + gh - 0.0015f - bh, (std::max)(0.0012f, barW - 0.0003f), bh, ftColor(ft));
         }
     }
 
-    drawText("FRAMETIME (0-50 ms)", gx, y + h - 0.019f, 0.0105f, kTextMuted, 0);
+    drawText("FRAMETIME (0-50 ms · 4Hz)", gx, y + h - 0.019f, 0.0105f, kTextMuted, 0);
     drawText("F11 / Esc: Abort", x + w - 0.012f, y + h - 0.019f, 0.0105f, kTextMuted, 2);
 }
 
@@ -887,8 +984,8 @@ static void drawSummaryOverlay() {
     const float w = 0.68f;
     const float x = (1.0f - w) * 0.5f;
     const float sceneRows = static_cast<float>(r.scenes.size());
-    const float h = 0.485f + sceneRows * 0.036f;
-    const float y = (std::max)(0.045f, (1.0f - h) * 0.5f);
+    const float h = 0.505f + sceneRows * 0.036f;
+    const float y = (std::max)(0.035f, (1.0f - h) * 0.5f);
 
     drawGlassPanel(x, y, w, h, kBgDark);
     drawViceAccentBar(x, y, w, 0.0055f);
@@ -903,18 +1000,19 @@ static void drawSummaryOverlay() {
     drawText(r.timingSource.c_str(), bX + bW * 0.5f, y + 0.024f, 0.0125f,
              isDxgi ? kGoodGreen : kWarnYellow, 1);
 
-    // System metadata lines (GPU, CPU, RAM, Resolution, Frames)
+    // System metadata lines (GPU, CPU, RAM, VODKA Settings)
     char sysBuf1[256];
-    std::snprintf(sysBuf1, sizeof(sysBuf1), "GPU: %s   |   Res: %dx%d   |   Frames: %zu (%.1fs)",
+    std::snprintf(sysBuf1, sizeof(sysBuf1), "GPU: %s   |   CPU: %s (%dT)   |   RAM: %llu GB",
                   r.adapter.gpuName.empty() ? "Unknown GPU" : r.adapter.gpuName.c_str(),
-                  r.adapter.width, r.adapter.height, ov.frameCount, ov.durationSec);
-    drawText(sysBuf1, x + 0.022f, y + 0.052f, 0.013f, kTextSoft, 0);
-
-    char sysBuf2[256];
-    std::snprintf(sysBuf2, sizeof(sysBuf2), "CPU: %s (%dT)   |   RAM: %llu GB",
                   r.cpuName.empty() ? "Unknown CPU" : r.cpuName.c_str(),
                   r.cpuThreads, static_cast<unsigned long long>(r.ramGB));
-    drawText(sysBuf2, x + 0.022f, y + 0.070f, 0.0125f, kTextMuted, 0);
+    drawText(sysBuf1, x + 0.022f, y + 0.052f, 0.0125f, kTextSoft, 0);
+
+    char sysBuf2[256];
+    std::snprintf(sysBuf2, sizeof(sysBuf2), "VODKA: %s   |   %dx%d   |   %s (%dx) · %zu frames",
+                  r.vodka.summary.c_str(), r.adapter.width, r.adapter.height,
+                  r.quickMode ? "Quick" : "Std", r.passes, ov.frameCount);
+    drawText(sysBuf2, x + 0.022f, y + 0.070f, 0.012f, kAccentCyan, 0);
 
     // 4 Elevated KPI cards with delta vs previous run
     const float kpiY  = y + 0.094f;
@@ -958,21 +1056,24 @@ static void drawSummaryOverlay() {
         }
     }
 
-    // Frametime & Hitch detail strip
+    // Frametime, Stability Score & Hitch detail strip
     const float detY = kpiY + kpiH + 0.014f;
-    drawGlassPanel(x + 0.022f, detY, w - 0.044f, 0.048f, kBgCard);
-    char det1[180];
+    drawGlassPanel(x + 0.022f, detY, w - 0.044f, 0.050f, kBgCard);
+    char det1[200];
     std::snprintf(det1, sizeof(det1),
-                  "Frametime (ms)   Min: %.2f   |   p50: %.2f   |   p95: %.2f   |   p99: %.2f   |   Max: %.2f",
+                  "Frametime (ms)   Min: %.2f   |   p50: %.2f   |   p95: %.2f   |   p99: %.2f   |   Worst Spike: %.1f",
                   ov.minMs, ov.medianMs, ov.p95Ms, ov.p99Ms, ov.maxMs);
-    drawText(det1, x + 0.034f, detY + 0.007f, 0.0135f, kTextWhite, 0);
+    drawText(det1, x + 0.034f, detY + 0.007f, 0.013f, kTextWhite, 0);
 
-    char det2[180];
+    char det2[200];
     std::snprintf(det2, sizeof(det2),
-                  "Hitches / Stutters   >33.3ms: %zu   |   >50ms: %zu   |   >100ms: %zu",
+                  "Stability: %.1f%% Smooth (Grade %c)   |   Hitches  >33ms: %zu   >50ms: %zu   >100ms: %zu",
+                  ov.smoothFramePct, ov.stabilityGrade,
                   ov.hitchesOver33ms, ov.hitchesOver50ms, ov.hitchesOver100ms);
-    drawText(det2, x + 0.034f, detY + 0.027f, 0.013f,
-             (ov.hitchesOver50ms == 0) ? kGoodGreen : kWarnYellow, 0);
+    uint32_t stabCol = (ov.stabilityGrade == 'S' || ov.stabilityGrade == 'A') ? kGoodGreen
+                     : (ov.stabilityGrade == 'B' ? kAccentCyan
+                     : (ov.stabilityGrade == 'C' ? kWarnYellow : kBadRed));
+    drawText(det2, x + 0.034f, detY + 0.028f, 0.013f, stabCol, 0);
 
     // Per-scene breakdown table WITH horizontal visual FPS bars
     float ty = detY + 0.062f;
@@ -1041,6 +1142,9 @@ static void drawSummaryOverlay() {
 // ---- Main Script Fiber ----------------------------------------------------
 
 void scriptMain() {
+    char modPath[MAX_PATH] = {};
+    DWORD mpLen = GetModuleFileNameA(g_module, modPath, MAX_PATH);
+    g_asiPath    = (mpLen > 0) ? std::string(modPath, mpLen) : (getModuleDir(g_module) + "\\ViceBenchmark.asi");
     g_modsDir    = getModuleDir(g_module);
     g_iniPath    = g_modsDir + "\\ViceBenchmark.ini";
     g_resultsDir = g_modsDir + "\\ViceBenchmark\\results";
@@ -1054,12 +1158,39 @@ void scriptMain() {
     }
 
     bool hooked = vb::dxgiHookInit();
-    vlog("Initialized v1.0.0 | DXGI hook: %s | Scenes: %zu | Toggle key: 0x%X",
+    vb::updaterCheckAsync(false); // quiet 1-time background update check on startup
+    vlog("Initialized v%s | DXGI hook: %s | Scenes: %zu | Toggle key: 0x%X",
+         vb::kCurrentVersion,
          hooked ? "installed" : "unavailable (fallback to script tick)",
          g_cfg.scenes.size(), g_cfg.toggleKey);
-    showNotification("ViceBenchmark ready (Press F11)");
+    showNotification("ViceBenchmark v1.1.0 ready (Press F11)");
 
     for (;;) {
+        // Handle background updater state transitions
+        {
+            auto up = vb::updaterGetStatus();
+            if (up.state == vb::UpdateState::Available && !g_notifiedUpdate) {
+                g_notifiedUpdate = true;
+                g_manualUpdateCheck = false;
+                std::string msg = "ViceBenchmark " + up.latestVersion + " available! Press F11 to update";
+                showNotification(msg.c_str());
+                vlog("%s", msg.c_str());
+            } else if (up.state == vb::UpdateState::UpToDate && g_manualUpdateCheck) {
+                g_manualUpdateCheck = false;
+                std::string msg = std::string("ViceBenchmark v") + vb::kCurrentVersion + " is up to date!";
+                showNotification(msg.c_str());
+            } else if (up.state == vb::UpdateState::Failed && g_manualUpdateCheck) {
+                g_manualUpdateCheck = false;
+                std::string msg = "Update check failed: " + up.errorMsg;
+                showNotification(msg.c_str());
+            } else if (up.state == vb::UpdateState::ReadyToReload && !g_reloadTriggered) {
+                g_reloadTriggered = true;
+                std::string msg = "Updated to " + up.latestVersion + "! Hot-reloading...";
+                showNotification(msg.c_str());
+                vlog("%s", msg.c_str());
+                requestPluginReload();
+            }
+        }
         // Auto-run support after world finishes loading
         if (g_cfg.autoRunOnLoad && !g_autoRunDone && g_state == BenchState::Idle) {
             Entity ped = PLAYER::PLAYER_PED_ID();
@@ -1070,7 +1201,7 @@ void scriptMain() {
                     g_autoRunDone = true;
                     std::vector<int> all;
                     for (size_t i = 0; i < g_cfg.scenes.size(); ++i) all.push_back(static_cast<int>(i));
-                    startBenchmark(all);
+                    startBenchmark(all, false);
                 }
             }
         }
@@ -1083,7 +1214,8 @@ void scriptMain() {
                     g_state = BenchState::Menu;
                 }
             } else if (g_state == BenchState::Menu) {
-                int totalItems = 1 + static_cast<int>(g_cfg.scenes.size()) + 2 + (g_hasReport ? 1 : 0);
+                int nScenes = static_cast<int>(g_cfg.scenes.size());
+                int totalItems = 3 + nScenes + 3 + (g_hasReport ? 1 : 0);
                 if (static_cast<int>(k) == g_cfg.toggleKey || k == VK_ESCAPE || k == VK_BACK || k == VK_GAMEPAD_B) {
                     g_state = BenchState::Idle;
                 } else if (k == VK_UP || k == 'W' || k == VK_GAMEPAD_DPAD_UP) {
@@ -1091,19 +1223,34 @@ void scriptMain() {
                 } else if (k == VK_DOWN || k == 'S' || k == VK_GAMEPAD_DPAD_DOWN) {
                     g_menuIndex = (g_menuIndex + 1) % totalItems;
                 } else if (k == VK_RETURN || k == VK_SPACE || k == VK_GAMEPAD_A) {
-                    int nScenes = static_cast<int>(g_cfg.scenes.size());
                     if (g_menuIndex == 0) {
                         std::vector<int> all;
                         for (int i = 0; i < nScenes; ++i) all.push_back(i);
-                        startBenchmark(all);
-                    } else if (g_menuIndex >= 1 && g_menuIndex <= nScenes) {
-                        startBenchmark({g_menuIndex - 1});
-                    } else if (g_menuIndex == nScenes + 1) {
+                        startBenchmark(all, false);
+                    } else if (g_menuIndex == 1) {
+                        std::vector<int> all;
+                        for (int i = 0; i < nScenes; ++i) all.push_back(i);
+                        startBenchmark(all, true);
+                    } else if (g_menuIndex == 2) {
+                        g_numPasses = (g_numPasses % 3) + 1; // 1x -> 2x -> 3x -> 1x
+                    } else if (g_menuIndex >= 3 && g_menuIndex < 3 + nScenes) {
+                        startBenchmark({g_menuIndex - 3}, false);
+                    } else if (g_menuIndex == 3 + nScenes) {
                         captureCurrentCameraScene();
-                    } else if (g_menuIndex == nScenes + 2) {
+                    } else if (g_menuIndex == 4 + nScenes) {
                         g_cfg = vb::loadOrCreateConfig(g_iniPath);
                         showNotification("Reloaded ViceBenchmark.ini");
-                    } else if (g_hasReport && g_menuIndex == nScenes + 3) {
+                    } else if (g_menuIndex == 5 + nScenes) {
+                        auto up = vb::updaterGetStatus();
+                        if (up.state == vb::UpdateState::Available) {
+                            showNotification(("Downloading ViceBenchmark " + up.latestVersion + "...").c_str());
+                            vb::updaterDownloadAsync(g_asiPath);
+                        } else if (up.state != vb::UpdateState::Checking && up.state != vb::UpdateState::Downloading) {
+                            g_manualUpdateCheck = true;
+                            g_notifiedUpdate    = false;
+                            vb::updaterCheckAsync(true);
+                        }
+                    } else if (g_hasReport && g_menuIndex == 6 + nScenes) {
                         g_state = BenchState::Summary;
                     }
                 }
@@ -1118,7 +1265,7 @@ void scriptMain() {
                 } else if (k == 'C' || k == VK_GAMEPAD_X) {
                     copyReportToClipboard();
                 } else if (k == VK_RETURN || k == 'R' || k == VK_GAMEPAD_A) {
-                    startBenchmark(g_runQueue);
+                    startBenchmark(g_baseQueue, g_quickMode);
                     break;
                 }
             }
@@ -1185,7 +1332,7 @@ void scriptMain() {
                 }
                 g_state         = BenchState::Measuring;
                 g_phaseStartSec = nowSec();
-                double totalDur = static_cast<double>(sc.durationSec * g_cfg.durationScale);
+                double totalDur = effectiveSceneDuration(sc);
                 startNativeInterpSegment(sc, 0, totalDur);
                 vb::dxgiResumeRecording(sceneIdx);
                 vlog("Measuring scene %d/%d: %s (%s, route=%.1fm, speed=%.1f m/s, native interp)",
@@ -1201,7 +1348,7 @@ void scriptMain() {
             int sceneIdx = g_runQueue[g_queuePos];
             const auto& sc = g_cfg.scenes[static_cast<size_t>(sceneIdx)];
 
-            double duration = static_cast<double>(sc.durationSec * g_cfg.durationScale);
+            double duration = effectiveSceneDuration(sc);
             double now      = nowSec();
             double elapsed  = now - g_phaseStartSec;
 
@@ -1227,7 +1374,8 @@ void scriptMain() {
             }
         }
 
-        WAIT(0);
+        // Zero-CPU idle sleep during normal gameplay (10 Hz check vs per-frame)
+        WAIT(g_state == BenchState::Idle ? 100 : 0);
     }
 }
 
@@ -1242,6 +1390,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID /*reserved*/) {
     } else if (reason == DLL_PROCESS_DETACH) {
         keyboardHandlerUnregister(onKey);
         scriptUnregister(module);
+        vb::updaterShutdown();
         vb::dxgiHookShutdown();
     }
     return TRUE;

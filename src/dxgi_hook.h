@@ -39,6 +39,11 @@ float dxgiRecentLow1PctFps();
 // Copy the last N frametimes (ms) for drawing the live sparkline graph.
 void dxgiCopyRecentFrametimes(float* out, int maxCount, int& outCount);
 
+// Enable/disable Present sampling & allocate/free the sample buffer on demand.
+// When inactive (normal gameplay), hookedPresent is a 1-branch passthrough (~0.3ns, 0 MB RAM).
+void dxgiBeginSession();
+void dxgiEndSession();
+
 // Start/pause/resume/stop recording frames into the benchmark sample buffer.
 void dxgiResetRecording();
 void dxgiResumeRecording(int sceneIndex);

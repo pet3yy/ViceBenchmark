@@ -58,7 +58,9 @@ static void writeStatsJson(std::ostream& os, const FrametimeStats& st, const cha
     os << indent << "  \"frametime_max_ms\": " << st.maxMs << ",\n";
     os << indent << "  \"hitches_over_33ms\": " << st.hitchesOver33ms << ",\n";
     os << indent << "  \"hitches_over_50ms\": " << st.hitchesOver50ms << ",\n";
-    os << indent << "  \"hitches_over_100ms\": " << st.hitchesOver100ms << "\n";
+    os << indent << "  \"hitches_over_100ms\": " << st.hitchesOver100ms << ",\n";
+    os << indent << "  \"smooth_frame_pct\": " << st.smoothFramePct << ",\n";
+    os << indent << "  \"stability_grade\": \"" << st.stabilityGrade << "\"\n";
     os << indent << "}";
 }
 
@@ -150,17 +152,170 @@ FrametimeStats computeStats(const std::vector<float>& frametimesMs) {
     st.low1PctFps  = st.p99Ms    > 0.001 ? (1000.0 / st.p99Ms)    : 0.0;
     st.low01PctFps = st.p999Ms   > 0.001 ? (1000.0 / st.p999Ms)   : 0.0;
 
+    // Frame-pacing stability score: % of frames without a noticeable stutter spike
+    double smoothCeiling = (std::max)(st.medianMs * 1.5, st.medianMs + 4.0);
+    size_t smoothCount   = 0;
+    for (float ft : frametimesMs) {
+        if (static_cast<double>(ft) <= smoothCeiling) smoothCount++;
+    }
+    st.smoothFramePct = (static_cast<double>(smoothCount) / static_cast<double>(st.frameCount)) * 100.0;
+    if (st.smoothFramePct >= 97.0 && st.hitchesOver50ms == 0)      st.stabilityGrade = 'S';
+    else if (st.smoothFramePct >= 93.0)                            st.stabilityGrade = 'A';
+    else if (st.smoothFramePct >= 85.0)                            st.stabilityGrade = 'B';
+    else if (st.smoothFramePct >= 75.0)                            st.stabilityGrade = 'C';
+    else                                                           st.stabilityGrade = 'D';
+
     return st;
+}
+
+static std::string extractJsonString(const std::string& text, const char* key) {
+    std::string needle = std::string("\"") + key + "\"";
+    auto pos = text.find(needle);
+    if (pos == std::string::npos) return {};
+    pos = text.find(':', pos + needle.size());
+    if (pos == std::string::npos) return {};
+    pos = text.find('\"', pos + 1);
+    if (pos == std::string::npos) return {};
+    std::string out;
+    for (size_t i = pos + 1; i < text.size(); ++i) {
+        if (text[i] == '\\' && i + 1 < text.size()) {
+            out += text[++i];
+        } else if (text[i] == '\"') {
+            break;
+        } else {
+            out += text[i];
+        }
+    }
+    return out;
+}
+
+static std::string getEnvStr(const char* name) {
+    char buf[256] = {};
+    DWORD n = GetEnvironmentVariableA(name, buf, sizeof(buf));
+    return (n > 0 && n < sizeof(buf)) ? std::string(buf, n) : std::string();
+}
+
+static std::string trimStr(const std::string& s) {
+    size_t a = 0;
+    while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    size_t b = s.size();
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+    return s.substr(a, b - a);
+}
+
+static std::string niceLabel(const std::string& raw) {
+    std::string lo = raw;
+    for (char& c : lo) if (c >= 'A' && c <= 'Z') c += 32;
+    if (lo == "series-s") return "Series S";
+    if (lo == "series-x") return "Series X";
+    if (lo == "dlss") return "DLSS";
+    if (lo == "fsr") return "FSR";
+    if (lo == "xess") return "XeSS";
+    if (lo == "off") return "Off";
+    if (lo == "hardware") return "Hardware RT";
+    if (lo == "software") return "Software RT";
+    if (lo == "native") return "Native/DLAA";
+    if (lo == "quality") return "Quality";
+    if (lo == "balanced") return "Balanced";
+    if (lo == "performance") return "Performance";
+    if (lo == "ultra quality") return "Ultra Quality";
+    if (lo == "ultra performance") return "Ultra Perf";
+    return raw;
+}
+
+VodkaSettings detectVodkaSettings(const std::string& modsDir) {
+    VodkaSettings vs;
+    std::string appData = getEnvStr("APPDATA");
+    std::string dataDir = getEnvStr("LARP_DATA_DIR");
+
+    // 1. Read launcher-config.json (console profile, RT mode, dataDir)
+    if (!appData.empty()) {
+        std::ifstream lf(appData + "\\app.skuza.vodka\\launcher-config.json", std::ios::binary);
+        if (lf) {
+            std::ostringstream ss;
+            ss << lf.rdbuf();
+            std::string txt = ss.str();
+            std::string con = extractJsonString(txt, "console");
+            std::string rt  = extractJsonString(txt, "rt");
+            std::string dd  = extractJsonString(txt, "dataDir");
+            if (!con.empty()) vs.consoleProfile = niceLabel(con);
+            if (!rt.empty())  vs.rtMode         = niceLabel(rt);
+            if (dataDir.empty() && !dd.empty()) dataDir = dd;
+        }
+    }
+
+    // 2. Locate title settings.ini (dataDir\7952987A\settings.ini or portable data\)
+    std::vector<std::string> iniCandidates;
+    if (!dataDir.empty()) iniCandidates.push_back(dataDir + "\\7952987A\\settings.ini");
+    if (!appData.empty()) iniCandidates.push_back(appData + "\\app.skuza.vodka\\data\\7952987A\\settings.ini");
+    std::string localApp = getEnvStr("LOCALAPPDATA");
+    if (!localApp.empty()) iniCandidates.push_back(localApp + "\\larp\\data\\7952987A\\settings.ini");
+    auto slash = modsDir.find_last_of("\\/");
+    if (slash != std::string::npos) {
+        std::string vodkaRoot = modsDir.substr(0, slash);
+        iniCandidates.push_back(vodkaRoot + "\\data\\7952987A\\settings.ini");
+    }
+
+    std::string rawUp, rawUpMode, rawFg, rawFgGen;
+    for (const auto& cand : iniCandidates) {
+        std::ifstream sf(cand);
+        if (!sf) continue;
+        std::string line;
+        while (std::getline(sf, line)) {
+            auto sc = line.find(';');
+            if (sc != std::string::npos) line.resize(sc);
+            auto hc = line.find('#');
+            if (hc != std::string::npos) line.resize(hc);
+            auto eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            std::string k = trimStr(line.substr(0, eq));
+            std::string v = trimStr(line.substr(eq + 1));
+            for (char& c : k) if (c >= 'A' && c <= 'Z') c += 32;
+            if (k == "upscaler")         rawUp     = v;
+            else if (k == "upscaler_mode")    rawUpMode = v;
+            else if (k == "frame_generation") rawFg     = v;
+            else if (k == "frame_generator")  rawFgGen  = v;
+        }
+        break;
+    }
+
+    // Environment overrides take precedence (per VODKA docs)
+    if (!getEnvStr("LARP_UPSCALER").empty())       rawUp     = getEnvStr("LARP_UPSCALER");
+    if (!getEnvStr("LARP_UPSCALER_SCALE").empty()) rawUpMode = getEnvStr("LARP_UPSCALER_SCALE");
+    if (!getEnvStr("LARP_FRAME_GEN").empty())      rawFg     = getEnvStr("LARP_FRAME_GEN");
+
+    vs.upscaler     = (!rawUp.empty() && rawUp != "default") ? niceLabel(rawUp) : "TAAU";
+    vs.upscalerMode = (!rawUpMode.empty() && rawUpMode != "default") ? niceLabel(rawUpMode) : "Auto";
+
+    if (!rawFg.empty() && rawFg != "off" && rawFg != "default" && rawFg != "0") {
+        std::string gen = (!rawFgGen.empty() && rawFgGen != "default") ? (niceLabel(rawFgGen) + " ") : "";
+        vs.frameGen = gen + rawFg;
+    } else {
+        vs.frameGen = "Off";
+    }
+
+    if (vs.consoleProfile.empty()) vs.consoleProfile = "Series S";
+    if (vs.rtMode.empty())         vs.rtMode         = "Default RT";
+
+    vs.summary = vs.consoleProfile + " | " + vs.rtMode + " | " + vs.upscaler +
+                 " (" + vs.upscalerMode + ") | FG: " + vs.frameGen;
+    return vs;
 }
 
 BenchmarkReport buildReport(const std::vector<FrameSample>& samples,
                             const std::vector<std::string>& sceneNames,
                             const std::string& timingSource,
-                            const AdapterInfo& adapter) {
+                            const AdapterInfo& adapter,
+                            const std::string& modsDir,
+                            int passes,
+                            bool quickMode) {
     BenchmarkReport rep;
     rep.timestamp    = currentTimestamp();
     rep.timingSource = timingSource;
     rep.adapter      = adapter;
+    rep.vodka        = detectVodkaSettings(modsDir);
+    rep.passes       = passes;
+    rep.quickMode    = quickMode;
 
     SYSTEM_INFO si{};
     GetSystemInfo(&si);
@@ -215,7 +370,10 @@ bool saveReportFiles(BenchmarkReport& report,
         jf << "    \"cpu\": \"" << jsonEscape(report.cpuName) << "\",\n";
         jf << "    \"cpu_threads\": " << report.cpuThreads << ",\n";
         jf << "    \"ram_gb\": " << report.ramGB << ",\n";
-        jf << "    \"resolution\": \"" << report.adapter.width << "x" << report.adapter.height << "\"\n";
+        jf << "    \"resolution\": \"" << report.adapter.width << "x" << report.adapter.height << "\",\n";
+        jf << "    \"vodka_settings\": \"" << jsonEscape(report.vodka.summary) << "\",\n";
+        jf << "    \"passes\": " << report.passes << ",\n";
+        jf << "    \"quick_mode\": " << (report.quickMode ? "true" : "false") << "\n";
         jf << "  },\n";
         jf << "  \"overall\": ";
         writeStatsJson(jf, report.overall, "  ");

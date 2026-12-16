@@ -12,7 +12,7 @@ if (-not $PackageRoot) {
 function Write-Header {
     Write-Host ""
     Write-Host "======================================================" -ForegroundColor Magenta
-    Write-Host "   VICE BENCHMARK v1.0.0  -  1-Click VODKA Installer  " -ForegroundColor Cyan
+    Write-Host "   VICE BENCHMARK v1.1.0  -  1-Click VODKA Installer  " -ForegroundColor Cyan
     Write-Host "======================================================" -ForegroundColor Magenta
     Write-Host ""
 }
