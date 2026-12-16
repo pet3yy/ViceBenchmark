@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
+#include <psapi.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -11,6 +12,7 @@
 
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3d12.lib")
+#pragma comment(lib, "psapi.lib")
 
 namespace vb {
 
@@ -43,9 +45,11 @@ float                 g_ring[kRingSize] = {};
 std::atomic<uint32_t> g_ringHead{0};
 std::atomic<float>    g_lastFtMs{0.0f};
 
-// Cached adapter info
-std::mutex  g_infoMutex;
-AdapterInfo g_adapterInfo;
+// Cached adapter info & VRAM/RAM telemetry
+std::mutex     g_infoMutex;
+AdapterInfo    g_adapterInfo;
+IDXGIAdapter3* g_adapter3 = nullptr;
+MemoryStats    g_memStats{};
 
 // Prevent double counting if Present calls Present1 internally on the same thread.
 thread_local int tl_presentDepth = 0;
@@ -194,6 +198,9 @@ bool dxgiHookInit() {
                     std::lock_guard<std::mutex> lk(g_infoMutex);
                     g_adapterInfo.gpuName         = wideToUtf8(desc.Description);
                     g_adapterInfo.dedicatedVramMB = desc.DedicatedVideoMemory / (1024ull * 1024ull);
+                    if (!g_adapter3) {
+                        adapter->QueryInterface(IID_PPV_ARGS(&g_adapter3));
+                    }
                 }
                 break;
             }
@@ -262,6 +269,13 @@ void dxgiHookShutdown() {
     Sleep(20);
     FrameSample* old = g_samples.exchange(nullptr, std::memory_order_acq_rel);
     delete[] old;
+    {
+        std::lock_guard<std::mutex> lk(g_infoMutex);
+        if (g_adapter3) {
+            g_adapter3->Release();
+            g_adapter3 = nullptr;
+        }
+    }
 }
 
 void dxgiBeginSession() {
@@ -271,7 +285,12 @@ void dxgiBeginSession() {
     g_lastPresentQpc.store(0, std::memory_order_relaxed);
     g_ringHead.store(0, std::memory_order_relaxed);
     g_totalPresents.store(0, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(g_infoMutex);
+        g_memStats = {};
+    }
     g_samplingActive.store(true, std::memory_order_release);
+    dxgiSampleMemory();
 }
 
 void dxgiEndSession() {
@@ -381,6 +400,38 @@ std::vector<FrameSample> dxgiTakeRecordedSamples() {
         out.assign(buf, buf + n);
     }
     return out;
+}
+
+void dxgiSampleMemory() {
+    uint64_t curVram = 0, budget = 0, curRam = 0;
+
+    {
+        std::lock_guard<std::mutex> lk(g_infoMutex);
+        if (g_adapter3) {
+            DXGI_QUERY_VIDEO_MEMORY_INFO vmi{};
+            if (SUCCEEDED(g_adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi))) {
+                curVram = vmi.CurrentUsage / (1024ull * 1024ull);
+                budget  = vmi.Budget       / (1024ull * 1024ull);
+            }
+        }
+    }
+
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+        curRam = pmc.WorkingSetSize / (1024ull * 1024ull);
+    }
+
+    std::lock_guard<std::mutex> lk(g_infoMutex);
+    g_memStats.currentVramMB = curVram;
+    g_memStats.vramBudgetMB  = budget;
+    g_memStats.currentRamMB  = curRam;
+    if (curVram > g_memStats.peakVramMB) g_memStats.peakVramMB = curVram;
+    if (curRam  > g_memStats.peakRamMB)  g_memStats.peakRamMB  = curRam;
+}
+
+MemoryStats dxgiGetMemoryStats() {
+    std::lock_guard<std::mutex> lk(g_infoMutex);
+    return g_memStats;
 }
 
 AdapterInfo dxgiGetAdapterInfo() {

@@ -48,6 +48,7 @@ struct BenchmarkReport {
     std::string              cpuName;
     int                      cpuThreads = 0;
     uint64_t                 ramGB      = 0;
+    MemoryStats              memory;
     VodkaSettings            vodka;
     int                      passes     = 1;
     bool                     quickMode  = false;
@@ -55,6 +56,8 @@ struct BenchmarkReport {
     std::vector<SceneResult> scenes;
     std::string              jsonPath;
     std::string              csvPath;
+    std::string              htmlPath;
+    std::string              pngPath;
 };
 
 // Detect active VODKA graphics/profile settings from launcher-config.json, settings.ini & LARP_* env vars.
@@ -68,6 +71,7 @@ BenchmarkReport buildReport(const std::vector<FrameSample>& samples,
                             const std::vector<std::string>& sceneNames,
                             const std::string& timingSource,
                             const AdapterInfo& adapter,
+                            const MemoryStats& memory,
                             const std::string& modsDir,
                             int passes,
                             bool quickMode);

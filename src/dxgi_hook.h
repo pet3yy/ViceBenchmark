@@ -56,6 +56,18 @@ void dxgiRecordFallbackFrame(int sceneIndex);
 // Retrieve recorded samples after stopping.
 std::vector<FrameSample> dxgiTakeRecordedSamples();
 
+struct MemoryStats {
+    uint64_t currentVramMB = 0;
+    uint64_t peakVramMB    = 0;
+    uint64_t vramBudgetMB  = 0;
+    uint64_t currentRamMB  = 0;
+    uint64_t peakRamMB     = 0;
+};
+
+// Sample current VRAM & Process RAM (call at ~4 Hz during benchmark; updates session peaks).
+void dxgiSampleMemory();
+MemoryStats dxgiGetMemoryStats();
+
 // Query GPU adapter name, VRAM, and current game window resolution.
 AdapterInfo dxgiGetAdapterInfo();
 

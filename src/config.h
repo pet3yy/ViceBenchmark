@@ -13,12 +13,15 @@ struct BenchmarkScene {
     Vector3     endPos{};
     Vector3     lookStart{};
     Vector3     lookEnd{};
-    float       heightAboveGround     = 3.5f; // >0: height above road/terrain
-    float       lookHeightAboveGround = 2.0f; // >0: look-at height above road/terrain
-    bool        followRoads           = true; // trace real GTA VI road nodes via PATHFIND
+    float       heightAboveGround     = 3.5f;   // >0: height above road/terrain
+    float       lookHeightAboveGround = 2.0f;   // >0: look-at height above road/terrain
+    bool        followRoads           = true;   // trace real GTA VI road nodes via PATHFIND
     float       routeLengthM          = 160.0f; // total travel distance along the road (~8 m/s over 20s)
+    bool        isCustom              = false;  // true for user-recorded/captured custom scenes (deletable in F11)
+    std::vector<Vector3> recordedCamPts;        // optional exact multi-waypoint track recorded in-game
+    std::vector<Vector3> recordedLookPts;       // matching look-at targets for recordedCamPts
     float       fov          = 55.0f;
-    float       warmupSec    = 5.0f;
+    float       warmupSec    = 6.0f;
     float       durationSec  = 20.0f;
     int         hour         = 12;
     int         minute       = 30;
@@ -37,13 +40,16 @@ struct BenchmarkConfig {
     std::vector<BenchmarkScene> scenes;
 };
 
-// Default 4-scene Vice City tour covering geometry, water/reflections, skyline/traffic, and RT night.
+// Default 5-scene Vice City tour covering downtown, beachfront, avenue, RT neon night, and highway streaming.
 std::vector<BenchmarkScene> defaultScenes();
 
 // Load config from iniPath. Creates a well-documented default INI if it does not exist.
 BenchmarkConfig loadOrCreateConfig(const std::string& iniPath);
 
-// Append a custom scene captured from the player's current camera into the INI file.
+// Rewrite the full INI file (used after adding or deleting custom scenes).
+bool saveConfigToIni(const std::string& iniPath, const BenchmarkConfig& cfg);
+
+// Append a custom scene captured/recorded in-game into the INI file.
 bool appendCustomSceneToIni(const std::string& iniPath, const BenchmarkScene& scene);
 
 } // namespace vb

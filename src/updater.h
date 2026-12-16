@@ -3,7 +3,7 @@
 
 namespace vb {
 
-constexpr const char* kCurrentVersion = "1.1.0";
+constexpr const char* kCurrentVersion = "1.2.0";
 
 enum class UpdateState {
     Idle,

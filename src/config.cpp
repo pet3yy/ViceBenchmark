@@ -62,50 +62,93 @@ static int parseKeyName(const std::string& v, int def) {
     return parseInt(up, def);
 }
 
-static void writeDefaultIni(const std::string& iniPath, const BenchmarkConfig& cfg) {
+static std::string serializeVecList(const std::vector<Vector3>& pts) {
+    std::string out;
+    char buf[64];
+    for (size_t i = 0; i < pts.size(); ++i) {
+        if (i > 0) out += '|';
+        std::snprintf(buf, sizeof(buf), "%.1f,%.1f,%.1f", pts[i].x, pts[i].y, pts[i].z);
+        out += buf;
+    }
+    return out;
+}
+
+static std::vector<Vector3> parseVecList(const std::string& v) {
+    std::vector<Vector3> out;
+    size_t start = 0;
+    while (start < v.size()) {
+        size_t bar = v.find('|', start);
+        std::string tok = (bar == std::string::npos) ? v.substr(start) : v.substr(start, bar - start);
+        float x = 0, y = 0, z = 0;
+        if (std::sscanf(tok.c_str(), "%f , %f , %f", &x, &y, &z) == 3) {
+            out.push_back({x, y, z});
+        }
+        if (bar == std::string::npos) break;
+        start = bar + 1;
+    }
+    return out;
+}
+
+static std::string keyNameFromVk(int vk) {
+    if (vk >= VK_F1 && vk <= VK_F12) return "F" + std::to_string(vk - VK_F1 + 1);
+    return std::to_string(vk);
+}
+
+static void writeSceneBlock(std::ostream& f, size_t idx1, const BenchmarkScene& sc) {
+    f << "[scene." << idx1 << "]\n";
+    f << "name = " << sc.name << "\n";
+    f << "description = " << sc.description << "\n";
+    if (sc.isCustom) f << "custom = 1\n";
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "%.1f, %.1f, %.1f", sc.startPos.x, sc.startPos.y, sc.startPos.z);
+    f << "start_pos = " << buf << "\n";
+    std::snprintf(buf, sizeof(buf), "%.1f, %.1f, %.1f", sc.endPos.x, sc.endPos.y, sc.endPos.z);
+    f << "end_pos = " << buf << "\n";
+    std::snprintf(buf, sizeof(buf), "%.1f, %.1f, %.1f", sc.lookStart.x, sc.lookStart.y, sc.lookStart.z);
+    f << "look_start = " << buf << "\n";
+    std::snprintf(buf, sizeof(buf), "%.1f, %.1f, %.1f", sc.lookEnd.x, sc.lookEnd.y, sc.lookEnd.z);
+    f << "look_end = " << buf << "\n";
+    f << "height_above_ground = " << sc.heightAboveGround << "\n";
+    f << "look_height_above_ground = " << sc.lookHeightAboveGround << "\n";
+    f << "follow_roads = " << (sc.followRoads ? 1 : 0) << "\n";
+    f << "route_length_m = " << sc.routeLengthM << "\n";
+    if (!sc.recordedCamPts.empty()) {
+        f << "waypoints = " << serializeVecList(sc.recordedCamPts) << "\n";
+    }
+    if (!sc.recordedLookPts.empty()) {
+        f << "lookpoints = " << serializeVecList(sc.recordedLookPts) << "\n";
+    }
+    f << "fov = " << sc.fov << "\n";
+    f << "warmup_sec = " << sc.warmupSec << "\n";
+    f << "duration_sec = " << sc.durationSec << "\n";
+    f << "hour = " << sc.hour << "\n";
+    f << "minute = " << sc.minute << "\n";
+    f << "weather = " << sc.weather << "\n\n";
+}
+
+static bool writeFullIni(const std::string& iniPath, const BenchmarkConfig& cfg) {
     std::ofstream f(iniPath, std::ios::binary | std::ios::trunc);
-    if (!f) return;
-    f << "# ViceBenchmark Configuration\n";
-    f << "# Drop ViceBenchmark.asi + ViceBenchmark.ini into VODKA\\mods\\\n";
-    f << "# Press F11 in-game to open the Benchmark menu, or set auto_run = 1 for unattended runs.\n\n";
+    if (!f) return false;
+    f << "# ViceBenchmark v1.2 Configuration\n";
+    f << "# Drop ViceBenchmark.asi into VODKA\\mods\\ and press F11 in-game.\n";
+    f << "# Set auto_run = 1 for unattended benchmark runs.\n\n";
     f << "[general]\n";
-    f << "toggle_key = F11\n";
-    f << "auto_run = 0\n";
-    f << "auto_run_delay_sec = 8.0\n";
-    f << "hide_game_hud = 1\n";
-    f << "show_live_hud = 1\n";
-    f << "save_csv_and_json = 1\n";
-    f << "warmup_scale = 1.0\n";
-    f << "duration_scale = 1.0\n\n";
+    f << "toggle_key = " << keyNameFromVk(cfg.toggleKey) << "\n";
+    f << "auto_run = " << (cfg.autoRunOnLoad ? 1 : 0) << "\n";
+    f << "auto_run_delay_sec = " << cfg.autoRunDelaySec << "\n";
+    f << "hide_game_hud = " << (cfg.hideGameHud ? 1 : 0) << "\n";
+    f << "show_live_hud = " << (cfg.showLiveHud ? 1 : 0) << "\n";
+    f << "save_csv_and_json = " << (cfg.saveCsvAndJson ? 1 : 0) << "\n";
+    f << "warmup_scale = " << cfg.warmupScale << "\n";
+    f << "duration_scale = " << cfg.durationScale << "\n\n";
     f << "# Weather names supported in GTA VI (1.0.2.1):\n";
     f << "#   sunny, am_clear, highpressure, am_mixed, fog, am_fog,\n";
     f << "#   am_heavyrain, am_thunder_storm, am_thunder_lightning_au, am_tropical_storm, hurricane\n\n";
 
     for (size_t i = 0; i < cfg.scenes.size(); ++i) {
-        const auto& sc = cfg.scenes[i];
-        f << "[scene." << (i + 1) << "]\n";
-        f << "name = " << sc.name << "\n";
-        f << "description = " << sc.description << "\n";
-        char buf[128];
-        std::snprintf(buf, sizeof(buf), "%.1f, %.1f, %.1f", sc.startPos.x, sc.startPos.y, sc.startPos.z);
-        f << "start_pos = " << buf << "\n";
-        std::snprintf(buf, sizeof(buf), "%.1f, %.1f, %.1f", sc.endPos.x, sc.endPos.y, sc.endPos.z);
-        f << "end_pos = " << buf << "\n";
-        std::snprintf(buf, sizeof(buf), "%.1f, %.1f, %.1f", sc.lookStart.x, sc.lookStart.y, sc.lookStart.z);
-        f << "look_start = " << buf << "\n";
-        std::snprintf(buf, sizeof(buf), "%.1f, %.1f, %.1f", sc.lookEnd.x, sc.lookEnd.y, sc.lookEnd.z);
-        f << "look_end = " << buf << "\n";
-        f << "height_above_ground = " << sc.heightAboveGround << "\n";
-        f << "look_height_above_ground = " << sc.lookHeightAboveGround << "\n";
-        f << "follow_roads = " << (sc.followRoads ? 1 : 0) << "\n";
-        f << "route_length_m = " << sc.routeLengthM << "\n";
-        f << "fov = " << sc.fov << "\n";
-        f << "warmup_sec = " << sc.warmupSec << "\n";
-        f << "duration_sec = " << sc.durationSec << "\n";
-        f << "hour = " << sc.hour << "\n";
-        f << "minute = " << sc.minute << "\n";
-        f << "weather = " << sc.weather << "\n\n";
+        writeSceneBlock(f, i + 1, cfg.scenes[i]);
     }
+    return f.good();
 }
 
 } // namespace
@@ -201,6 +244,28 @@ std::vector<BenchmarkScene> defaultScenes() {
         list.push_back(std::move(s));
     }
 
+    // Scene 5: Route 1 Keys Highway — VERY FAST 900m overseas highway run (~216 km/h) away from Vice City
+    {
+        BenchmarkScene s;
+        s.name                  = "Route 1 Highway (215 km/h)";
+        s.description           = "Open Keys highway away from city: extreme high-speed streaming";
+        s.startPos              = {-2054.6f, -5476.8f, 7.0f};
+        s.endPos                = {-2050.0f, -4550.0f, 7.0f};
+        s.lookStart             = {-2053.0f, -5350.0f, 4.0f};
+        s.lookEnd               = {-2048.0f, -4400.0f, 4.0f};
+        s.heightAboveGround     = 4.0f;
+        s.lookHeightAboveGround = 2.2f;
+        s.followRoads           = true;
+        s.routeLengthM          = 900.0f;
+        s.fov                   = 65.0f;
+        s.warmupSec             = 6.0f;
+        s.durationSec           = 15.0f;
+        s.hour                  = 14;
+        s.minute                = 0;
+        s.weather               = "sunny";
+        list.push_back(std::move(s));
+    }
+
     return list;
 }
 
@@ -210,7 +275,7 @@ BenchmarkConfig loadOrCreateConfig(const std::string& iniPath) {
 
     std::ifstream f(iniPath);
     if (!f) {
-        writeDefaultIni(iniPath, cfg);
+        writeFullIni(iniPath, cfg);
         return cfg;
     }
 
@@ -268,6 +333,9 @@ BenchmarkConfig loadOrCreateConfig(const std::string& iniPath) {
             else if (key == "look_height_above_ground") curScene->lookHeightAboveGround = parseFloat(val, curScene->lookHeightAboveGround);
             else if (key == "follow_roads")             curScene->followRoads           = parseBool(val, curScene->followRoads);
             else if (key == "route_length_m")           curScene->routeLengthM          = (std::max)(30.0f, parseFloat(val, curScene->routeLengthM));
+            else if (key == "custom")                   curScene->isCustom              = parseBool(val, curScene->isCustom);
+            else if (key == "waypoints")                curScene->recordedCamPts        = parseVecList(val);
+            else if (key == "lookpoints")               curScene->recordedLookPts       = parseVecList(val);
             else if (key == "fov")            curScene->fov         = parseFloat(val, curScene->fov);
             else if (key == "warmup_sec")     curScene->warmupSec   = (std::max)(0.5f, parseFloat(val, curScene->warmupSec));
             else if (key == "duration_sec")   curScene->durationSec = (std::max)(2.0f, parseFloat(val, curScene->durationSec));
@@ -283,28 +351,18 @@ BenchmarkConfig loadOrCreateConfig(const std::string& iniPath) {
     return cfg;
 }
 
+bool saveConfigToIni(const std::string& iniPath, const BenchmarkConfig& cfg) {
+    return writeFullIni(iniPath, cfg);
+}
+
 bool appendCustomSceneToIni(const std::string& iniPath, const BenchmarkScene& sc) {
     std::ofstream f(iniPath, std::ios::binary | std::ios::app);
     if (!f) return false;
-    char buf[128];
-    f << "\n[scene.custom]\n";
-    f << "name = " << sc.name << "\n";
-    f << "description = " << sc.description << "\n";
-    std::snprintf(buf, sizeof(buf), "%.1f, %.1f, %.1f", sc.startPos.x, sc.startPos.y, sc.startPos.z);
-    f << "start_pos = " << buf << "\n";
-    std::snprintf(buf, sizeof(buf), "%.1f, %.1f, %.1f", sc.endPos.x, sc.endPos.y, sc.endPos.z);
-    f << "end_pos = " << buf << "\n";
-    std::snprintf(buf, sizeof(buf), "%.1f, %.1f, %.1f", sc.lookStart.x, sc.lookStart.y, sc.lookStart.z);
-    f << "look_start = " << buf << "\n";
-    std::snprintf(buf, sizeof(buf), "%.1f, %.1f, %.1f", sc.lookEnd.x, sc.lookEnd.y, sc.lookEnd.z);
-    f << "look_end = " << buf << "\n";
-    f << "fov = " << sc.fov << "\n";
-    f << "warmup_sec = " << sc.warmupSec << "\n";
-    f << "duration_sec = " << sc.durationSec << "\n";
-    f << "hour = " << sc.hour << "\n";
-    f << "minute = " << sc.minute << "\n";
-    f << "weather = " << sc.weather << "\n";
-    return true;
+    f << "\n";
+    BenchmarkScene copy = sc;
+    copy.isCustom = true;
+    writeSceneBlock(f, 99, copy);
+    return f.good();
 }
 
 } // namespace vb

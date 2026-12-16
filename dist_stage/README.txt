@@ -1,4 +1,4 @@
-ViceBenchmark v1.1.0 — Deterministic Benchmark Mod for VODKA (GTA VI)
+ViceBenchmark v1.2.0 — Deterministic Benchmark Mod for VODKA (GTA VI)
 =====================================================================
 
 QUICK INSTALL (1-CLICK):

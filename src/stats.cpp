@@ -1,4 +1,5 @@
 #include "stats.h"
+#include "png_card.h"
 
 #include <windows.h>
 #include <intrin.h>
@@ -306,6 +307,7 @@ BenchmarkReport buildReport(const std::vector<FrameSample>& samples,
                             const std::vector<std::string>& sceneNames,
                             const std::string& timingSource,
                             const AdapterInfo& adapter,
+                            const MemoryStats& memory,
                             const std::string& modsDir,
                             int passes,
                             bool quickMode) {
@@ -313,6 +315,7 @@ BenchmarkReport buildReport(const std::vector<FrameSample>& samples,
     rep.timestamp    = currentTimestamp();
     rep.timingSource = timingSource;
     rep.adapter      = adapter;
+    rep.memory       = memory;
     rep.vodka        = detectVodkaSettings(modsDir);
     rep.passes       = passes;
     rep.quickMode    = quickMode;
@@ -356,6 +359,8 @@ bool saveReportFiles(BenchmarkReport& report,
     std::string base = resultsDir + "\\benchmark_" + report.timestamp;
     report.jsonPath  = base + ".json";
     report.csvPath   = base + "_frames.csv";
+    report.htmlPath  = base + ".html";
+    report.pngPath   = base + ".png";
 
     // Write JSON summary
     {
@@ -367,9 +372,12 @@ bool saveReportFiles(BenchmarkReport& report,
         jf << "  \"system\": {\n";
         jf << "    \"gpu\": \"" << jsonEscape(report.adapter.gpuName) << "\",\n";
         jf << "    \"vram_mb\": " << report.adapter.dedicatedVramMB << ",\n";
+        jf << "    \"peak_vram_mb\": " << report.memory.peakVramMB << ",\n";
+        jf << "    \"vram_budget_mb\": " << report.memory.vramBudgetMB << ",\n";
         jf << "    \"cpu\": \"" << jsonEscape(report.cpuName) << "\",\n";
         jf << "    \"cpu_threads\": " << report.cpuThreads << ",\n";
         jf << "    \"ram_gb\": " << report.ramGB << ",\n";
+        jf << "    \"peak_ram_mb\": " << report.memory.peakRamMB << ",\n";
         jf << "    \"resolution\": \"" << report.adapter.width << "x" << report.adapter.height << "\",\n";
         jf << "    \"vodka_settings\": \"" << jsonEscape(report.vodka.summary) << "\",\n";
         jf << "    \"passes\": " << report.passes << ",\n";
@@ -408,6 +416,100 @@ bool saveReportFiles(BenchmarkReport& report,
                << s.elapsedMs << ',' << s.frametimeMs << ',' << fps << '\n';
         }
     }
+
+    // Write standalone interactive HTML report (frametime chart + per-scene breakdown + Run A vs B compare)
+    {
+        std::ofstream hf(report.htmlPath, std::ios::binary | std::ios::trunc);
+        if (hf) {
+            hf << R"HTML(<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ViceBenchmark Report</title>
+<style>
+:root{--bg:#090c14;--card:#111726;--border:#24304a;--pink:#ff2e88;--cyan:#2ce6ff;--green:#3ee68b;--amber:#ffd147;--red:#ff4d5e;--text:#f2f6ff;--muted:#8d9cb5}
+*{box-sizing:border-box}body{margin:0;padding:28px;background:radial-gradient(circle at 15% 0%,#1a1130 0%,var(--bg) 50%);color:var(--text);font-family:'Segoe UI',system-ui,sans-serif}
+.wrap{max-width:1120px;margin:0 auto}.bar{height:4px;border-radius:4px;background:linear-gradient(90deg,var(--pink),#a24bff,var(--cyan));margin-bottom:18px}
+.hdr{display:flex;justify-content:space-between;align-items:flex-end;flex-wrap:wrap;gap:12px;margin-bottom:16px}
+h1{margin:0;font-size:28px;letter-spacing:.04em}.pill{display:inline-block;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;background:#2ce6ff1f;color:var(--cyan);border:1px solid #2ce6ff44}
+.meta{color:var(--muted);font-size:13px;line-height:1.6;margin-bottom:18px}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:18px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:14px 16px}
+.kpi .lbl{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em}.kpi .val{font-size:30px;font-weight:700;margin:4px 0}.kpi .sub{font-size:12px;color:var(--muted)}
+canvas{width:100%;height:240px;display:block;background:#070a10;border-radius:8px;border:1px solid var(--border)}
+table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}th,td{padding:8px 10px;border-bottom:1px solid #1d2638;text-align:right}th:first-child,td:first-child{text-align:left}th{color:var(--cyan);font-size:11px;text-transform:uppercase}
+.cmp{margin-top:18px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}.cmp input{color:var(--muted)}.pos{color:var(--green);font-weight:600}.neg{color:var(--red);font-weight:600}
+</style></head><body><div class="wrap"><div class="bar"></div>
+<div class="hdr"><div><h1>VICE BENCHMARK</h1><div class="meta" id="meta"></div></div><div><span class="pill" id="badge"></span></div></div>
+<div class="kpis" id="kpis"></div>
+<div class="card" style="margin-bottom:18px"><div style="display:flex;justify-content:space-between;margin-bottom:8px"><strong style="font-size:13px;letter-spacing:.06em;color:var(--cyan)">FRAMETIME TIMELINE (ms)</strong><span id="hover" style="font-size:12px;color:var(--muted)">Hover chart to inspect frames</span></div><canvas id="chart" width="1060" height="240"></canvas></div>
+<div class="card">
+<strong style="font-size:13px;letter-spacing:.06em;color:var(--cyan)">PER-SCENE BREAKDOWN</strong>
+<table><thead><tr><th>Scene</th><th>Avg FPS</th><th>Median</th><th>1% Low</th><th>0.1% Low</th><th>Smooth %</th><th>Hitches &gt;50ms</th></tr></thead><tbody id="scenes"></tbody></table>
+</div>
+<div class="card cmp"><strong style="color:var(--pink);font-size:13px">COMPARE RUN B (JSON):</strong><input type="file" id="cmpFile" accept=".json"><span id="cmpOut" style="font-size:13px"></span></div>
+</div><script>
+const DATA=)HTML";
+            // Embed compact JSON + downsampled frametime array (max 1200 points so HTML stays lightweight)
+            hf << std::fixed << std::setprecision(2);
+            hf << "{\"ts\":\"" << jsonEscape(report.timestamp) << "\",\"src\":\"" << jsonEscape(report.timingSource) << "\",";
+            hf << "\"gpu\":\"" << jsonEscape(report.adapter.gpuName) << "\",\"cpu\":\"" << jsonEscape(report.cpuName) << "\",";
+            hf << "\"threads\":" << report.cpuThreads << ",\"ramGB\":" << report.ramGB << ",";
+            hf << "\"peakVramMB\":" << report.memory.peakVramMB << ",\"vramBudgetMB\":" << report.memory.vramBudgetMB << ",\"peakRamMB\":" << report.memory.peakRamMB << ",";
+            hf << "\"res\":\"" << report.adapter.width << "x" << report.adapter.height << "\",\"vodka\":\"" << jsonEscape(report.vodka.summary) << "\",";
+            hf << "\"overall\":{\"avg\":" << report.overall.avgFps << ",\"med\":" << report.overall.medianFps << ",\"low1\":" << report.overall.low1PctFps << ",\"low01\":" << report.overall.low01PctFps;
+            hf << ",\"avgMs\":" << report.overall.avgMs << ",\"p50\":" << report.overall.medianMs << ",\"p99\":" << report.overall.p99Ms << ",\"maxMs\":" << report.overall.maxMs;
+            hf << ",\"smooth\":" << report.overall.smoothFramePct << ",\"grade\":\"" << report.overall.stabilityGrade << "\",\"h50\":" << report.overall.hitchesOver50ms << ",\"frames\":" << report.overall.frameCount << "},";
+            hf << "\"scenes\":[";
+            for (size_t i = 0; i < report.scenes.size(); ++i) {
+                const auto& sr = report.scenes[i];
+                if (i > 0) hf << ",";
+                hf << "{\"name\":\"" << jsonEscape(sr.sceneName) << "\",\"avg\":" << sr.stats.avgFps << ",\"med\":" << sr.stats.medianFps
+                   << ",\"low1\":" << sr.stats.low1PctFps << ",\"low01\":" << sr.stats.low01PctFps << ",\"smooth\":" << sr.stats.smoothFramePct
+                   << ",\"h50\":" << sr.stats.hitchesOver50ms << "}";
+            }
+            hf << "],\"ft\":[";
+            size_t step = samples.size() > 1200 ? (samples.size() / 1200) : 1;
+            bool firstFt = true;
+            for (size_t i = 0; i < samples.size(); i += step) {
+                if (!firstFt) hf << ",";
+                firstFt = false;
+                hf << samples[i].frametimeMs;
+            }
+            hf << "]};\n";
+            hf << R"HTML(
+document.getElementById('badge').textContent = DATA.src + ' · Grade ' + DATA.overall.grade;
+document.getElementById('meta').innerHTML = `<b>GPU:</b> ${DATA.gpu} &nbsp;|&nbsp; <b>CPU:</b> ${DATA.cpu} (${DATA.threads}T) &nbsp;|&nbsp; <b>RAM:</b> ${DATA.ramGB} GB<br><b>VODKA:</b> ${DATA.vodka} &nbsp;|&nbsp; <b>Res:</b> ${DATA.res} &nbsp;|&nbsp; <b>Peak VRAM:</b> ${DATA.peakVramMB} MB &nbsp;|&nbsp; <b>Peak RAM:</b> ${DATA.peakRamMB} MB`;
+const kpis=[
+ ['Avg FPS',DATA.overall.avg.toFixed(1),DATA.overall.avgMs.toFixed(2)+' ms avg','#2ce6ff'],
+ ['Median FPS',DATA.overall.med.toFixed(1),DATA.overall.p50.toFixed(2)+' ms p50','#f2f6ff'],
+ ['1% Low',DATA.overall.low1.toFixed(1),DATA.overall.p99.toFixed(2)+' ms p99','#ffd147'],
+ ['0.1% Low',DATA.overall.low01.toFixed(1),'Worst '+DATA.overall.maxMs.toFixed(1)+' ms','#ff4d5e'],
+ ['Stability',DATA.overall.smooth.toFixed(1)+'%','Grade '+DATA.overall.grade+' · '+DATA.overall.h50+' hitches','#3ee68b'],
+ ['Peak VRAM',DATA.peakVramMB+' MB','Budget '+DATA.vramBudgetMB+' MB · RAM '+DATA.peakRamMB+' MB','#a24bff']
+];
+document.getElementById('kpis').innerHTML=kpis.map(k=>`<div class="card kpi"><div class="lbl">${k[0]}</div><div class="val" style="color:${k[3]}">${k[1]}</div><div class="sub">${k[2]}</div></div>`).join('');
+document.getElementById('scenes').innerHTML=DATA.scenes.map(s=>`<tr><td>${s.name}</td><td><b>${s.avg.toFixed(1)}</b></td><td>${s.med.toFixed(1)}</td><td>${s.low1.toFixed(1)}</td><td>${s.low01.toFixed(1)}</td><td>${s.smooth.toFixed(1)}%</td><td>${s.h50}</td></tr>`).join('');
+const cv=document.getElementById('chart'),ctx=cv.getContext('2d'),ft=DATA.ft,maxY=Math.max(50,Math.min(120,Math.max(...ft)*1.1));
+function draw(hi=-1){
+ ctx.clearRect(0,0,cv.width,cv.height);
+ [[16.67,'#3ee68b66','60 FPS (16.7ms)'],[33.33,'#ffd14766','30 FPS (33.3ms)']].forEach(([ms,col,lbl])=>{
+  const y=cv.height-(ms/maxY)*cv.height;ctx.strokeStyle=col;ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(cv.width,y);ctx.stroke();
+  ctx.fillStyle=col;ctx.font='11px sans-serif';ctx.fillText(lbl,8,y-4);
+ });
+ if(!ft.length)return;
+ ctx.strokeStyle='#2ce6ff';ctx.lineWidth=1.5;ctx.beginPath();
+ ft.forEach((v,i)=>{const x=(i/(ft.length-1||1))*cv.width,y=cv.height-Math.min(1,v/maxY)*cv.height;i?ctx.lineTo(x,y):ctx.moveTo(x,y);});
+ ctx.stroke();
+ if(hi>=0&&hi<ft.length){const x=(hi/(ft.length-1||1))*cv.width;ctx.strokeStyle='#ff2e88';ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,cv.height);ctx.stroke();}
+}
+draw();
+cv.onmousemove=e=>{const r=cv.getBoundingClientRect(),idx=Math.round(((e.clientX-r.left)/r.width)*(ft.length-1));if(idx>=0&&idx<ft.length){document.getElementById('hover').textContent=`Sample #${idx}: ${ft[idx].toFixed(2)} ms (${(1000/ft[idx]).toFixed(1)} FPS)`;draw(idx);}};
+document.getElementById('cmpFile').onchange=async e=>{const f=e.target.files[0];if(!f)return;const b=JSON.parse(await f.text());const o=b.overall;const fmt=(a,bv)=>{const d=a-bv,p=bv?(d/bv*100):0;return `<span class="${d>=0?'pos':'neg'}">${d>=0?'+':''}${d.toFixed(1)} (${p>=0?'+':''}${p.toFixed(1)}%)</span>`;};document.getElementById('cmpOut').innerHTML=`vs ${b.timestamp}: Avg ${fmt(DATA.overall.avg,o.avg_fps)} · 1% Low ${fmt(DATA.overall.low1,o.low_1pct_fps)} · Peak VRAM ${(DATA.peakVramMB-(b.system.peak_vram_mb||0))>=0?'+':''}${DATA.peakVramMB-(b.system.peak_vram_mb||0)} MB`;};
+</script></body></html>)HTML";
+        }
+    }
+
+    // Write inline-friendly 1200px PNG Results Card for Discord / Fluxer
+    saveReportPng(report, samples, report.pngPath);
 
     return true;
 }
